@@ -1,0 +1,222 @@
+version: '3.8'
+
+services:
+  # 1. Grafana - The unified UI visualization layer
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    ports:
+      - "3333:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_AUTH_ANONYMOUS_ENABLED=false
+      - GF_AUTH_BASIC_ENABLED=true
+      - GF_FEATURE_TOGGLES_ENABLE=traceqlEditor
+    volumes:
+      - grafana-storage:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus
+      - loki
+      - tempo
+
+  # 2. Prometheus - receives OTLP metrics pushed by agents/SDKs
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--web.enable-otlp-receiver'
+    ports:
+      - "9090:9090"
+
+  # 3. Loki - Stores application logs (ingested by Alloy)
+  loki:
+    image: grafana/loki:latest
+    container_name: loki
+    volumes:
+      - ./loki.yml:/etc/loki/local-config.yaml
+    command: -config.file=/etc/loki/local-config.yaml
+    ports:
+      - "3100:3100"
+
+  # 4. Tempo - Stores microservice traces and spans
+  tempo:
+    image: grafana/tempo:latest
+    container_name: tempo
+    volumes:
+      - ./tempo.yml:/etc/tempo-local.yaml
+    command: [ "-config.file=/etc/tempo-local.yaml" ]
+    ports:
+      - "3200:3200"   # Tempo UI / HTTP
+      - "4317:4317"   # OTLP gRPC Ingest
+      - "4318:4318"   # OTLP HTTP Ingest
+
+  # 5. Alloy - Collects sample-app Docker logs and pushes them to Loki
+  alloy:
+    image: grafana/alloy:v1.7.5
+    container_name: alloy
+    command:
+      - run
+      - /etc/alloy/config.alloy
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --stability.level=generally-available
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      - "12345:12345"
+    depends_on:
+      - loki
+
+  # 6. Sample Python app — OTel auto-agent via opentelemetry-instrument
+  app:
+    build: ./sample-app
+    container_name: sample-otel-app
+    ports:
+      - "8080:8080"
+    environment:
+      - OTEL_SERVICE_NAME=demo-python-app
+      - OTEL_RESOURCE_ATTRIBUTES=service.name=demo-python-app,deployment.environment=demo
+      - OTEL_TRACES_EXPORTER=otlp
+      - OTEL_METRICS_EXPORTER=otlp
+      - OTEL_LOGS_EXPORTER=none
+      # Traces → Tempo
+      - OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://tempo:4317
+      - OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=grpc
+      # Metrics → Prometheus (OTLP push)
+      - OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://prometheus:9090/api/v1/otlp/v1/metrics
+      - OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=http/protobuf
+      - OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION=explicit_bucket_histogram
+      - OTEL_METRIC_EXPORT_INTERVAL=5000
+      - OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED=true
+      - APP_PORT=8080
+      - APP_BASE_URL=http://127.0.0.1:8080
+    labels:
+      - logging.service=demo-python-app
+      - logging.runtime=python
+    command: ["python", "app.py"]
+    depends_on:
+      - tempo
+      - prometheus
+      - alloy
+
+  # 7. Sample Java app — OTel Java agent via JAVA_TOOL_OPTIONS
+  java-app:
+    build: ./sample-java-app
+    container_name: sample-otel-java-app
+    ports:
+      - "8081:8081"
+    environment:
+      - OTEL_SERVICE_NAME=demo-java-app
+      - OTEL_RESOURCE_ATTRIBUTES=service.name=demo-java-app,deployment.environment=demo
+      - OTEL_TRACES_EXPORTER=otlp
+      - OTEL_METRICS_EXPORTER=otlp
+      - OTEL_LOGS_EXPORTER=none
+      - OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://tempo:4317
+      - OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=grpc
+      - OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://prometheus:9090/api/v1/otlp/v1/metrics
+      - OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=http/protobuf
+      - OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION=explicit_bucket_histogram
+      - OTEL_METRIC_EXPORT_INTERVAL=5000
+      - APP_PORT=8081
+      - APP_BASE_URL=http://127.0.0.1:8081
+      - JAVA_TOOL_OPTIONS=-javaagent:/otel/opentelemetry-javaagent.jar
+    labels:
+      - logging.service=demo-java-app
+      - logging.runtime=java
+    depends_on:
+      - tempo
+      - prometheus
+      - alloy
+
+  # 8a. Native binary WITHOUT in-process SDK — Approach A: OBI eBPF auto-agent
+  native-app:
+    build: ./sample-native-app
+    container_name: sample-otel-native-app
+    ports:
+      - "8082:8082"
+    environment:
+      - APP_PORT=8082
+      - OTEL_SERVICE_NAME=demo-native-app
+      - OTEL_RESOURCE_ATTRIBUTES=service.name=demo-native-app,deployment.environment=demo
+    labels:
+      - logging.service=demo-native-app
+      - logging.runtime=native-ebpf
+    depends_on:
+      - tempo
+      - alloy
+
+  # 8b-sdk. OpenTelemetry C++ SDK image → export files with ./export-artifacts.sh otel
+  otel-cpp-sdk:
+    image: otel-cpp-sdk:v1.18.0
+    build:
+      context: ./sample-native-app-sdk
+      dockerfile: Dockerfile.otel-sdk
+      args:
+        OTEL_CPP_VERSION: v1.18.0
+    profiles:
+      - build-sdk
+
+  # 8b-build. Compile app using ./artifacts/otel → export binary with ./export-artifacts.sh app
+  native-sdk-app-build:
+    image: demo-native-sdk-app-build:latest
+    build:
+      context: ./sample-native-app-sdk
+      dockerfile: Dockerfile.app-build
+    profiles:
+      - build-app
+
+  # 8b. Runtime — Approach B (in-process OTel C++ SDK)
+  native-sdk-app:
+    build:
+      context: ./sample-native-app-sdk
+      dockerfile: Dockerfile
+    container_name: sample-otel-native-sdk-app
+    ports:
+      - "8083:8083"
+    environment:
+      - APP_PORT=8083
+      - OTEL_SERVICE_NAME=demo-native-sdk-app
+      - OTEL_RESOURCE_ATTRIBUTES=service.name=demo-native-sdk-app,deployment.environment=demo,native.instrumentation=in-process-sdk
+      - OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://tempo:4318/v1/traces
+      - OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://prometheus:9090/api/v1/otlp/v1/metrics
+      - OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+      - OTEL_METRIC_EXPORT_INTERVAL=5000
+    labels:
+      - logging.service=demo-native-sdk-app
+      - logging.runtime=native-sdk
+    depends_on:
+      - tempo
+      - prometheus
+      - alloy
+
+  # 9. OBI eBPF — traces → Tempo, metrics → Prometheus (both OTLP push)
+  obi:
+    image: otel/ebpf-instrument:v0.10.0
+    container_name: sample-otel-obi
+    pid: "host"
+    privileged: true
+    environment:
+      - OTEL_EBPF_OPEN_PORT=8082
+      - OTEL_EBPF_AUTO_TARGET_EXE=*/demo-native-app
+      - OTEL_SERVICE_NAME=demo-native-app
+      - OTEL_RESOURCE_ATTRIBUTES=service.name=demo-native-app,deployment.environment=demo
+      - OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://tempo:4317
+      - OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=grpc
+      - OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://prometheus:9090/api/v1/otlp/v1/metrics
+      - OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=http/protobuf
+      - OTEL_METRIC_EXPORT_INTERVAL=5000
+      - OTEL_EBPF_TRACE_PRINTER=text
+      - OTEL_EBPF_LOG_LEVEL=INFO
+    depends_on:
+      - native-app
+      - tempo
+      - prometheus
+
+volumes:
+  grafana-storage:

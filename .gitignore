@@ -1,0 +1,3 @@
+# Exported native-sdk build products (from sample-native-app-sdk/export-artifacts.sh)
+sample-native-app-sdk/artifacts/otel/
+sample-native-app-sdk/artifacts/bin/

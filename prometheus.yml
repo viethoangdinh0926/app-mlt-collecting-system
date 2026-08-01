@@ -1,0 +1,17 @@
+global:
+  scrape_interval: 5s
+
+# Accept OTLP metrics pushed by OpenTelemetry agents/SDKs
+# Endpoint: http://prometheus:9090/api/v1/otlp/v1/metrics
+otlp:
+  promote_resource_attributes:
+    - service.name
+    - service.namespace
+    - service.instance.id
+    - deployment.environment
+    - host.name
+    - native.instrumentation
+
+# No app scrape targets — metrics are pushed via OTLP.
+# (Prometheus still exposes its own /metrics for optional self-monitoring.)
+scrape_configs: []

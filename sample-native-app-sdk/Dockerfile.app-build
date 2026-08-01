@@ -1,0 +1,43 @@
+# Compile the native demo app using the OTel SDK files under ./artifacts/otel.
+#
+# Prerequisites:
+#   docker-compose --profile build-sdk build otel-cpp-sdk
+#   ./export-artifacts.sh otel
+#
+# Build:
+#   docker-compose --profile build-app build native-sdk-app-build
+#   ./export-artifacts.sh app
+
+FROM debian:bookworm AS compile
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    libcurl4-openssl-dev \
+    libprotobuf-dev \
+    nlohmann-json3-dev \
+    pkg-config \
+    protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+# SDK install tree exported from otel-cpp-sdk image → ./artifacts/otel
+COPY artifacts/otel /opt/otel
+
+WORKDIR /src
+COPY CMakeLists.txt \
+     otel_tracing.h \
+     otel_tracing.cpp \
+     server.cpp \
+     ./
+
+RUN cmake -S . -B build \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_PREFIX_PATH=/opt/otel \
+ && cmake --build build -j"$(nproc)"
+
+# Artifact image: compiled binary only (exported to host via export-artifacts.sh)
+FROM debian:bookworm-slim
+
+COPY --from=compile /src/build/demo-native-sdk-app /out/demo-native-sdk-app
+
+CMD ["true"]

@@ -1,0 +1,48 @@
+# Build the OpenTelemetry C++ SDK install tree as an image, then export files:
+#
+#   docker-compose --profile build-sdk build otel-cpp-sdk
+#   ./export-artifacts.sh otel
+#
+# That writes ./artifacts/otel/{lib,include,...} for later COPY in other Dockerfiles.
+
+FROM debian:bookworm AS otel-sdk-build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    cmake \
+    git \
+    libcurl4-openssl-dev \
+    libprotobuf-dev \
+    nlohmann-json3-dev \
+    pkg-config \
+    protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG OTEL_CPP_VERSION=v1.18.0
+WORKDIR /src
+RUN git clone --depth 1 --branch ${OTEL_CPP_VERSION} \
+      --recurse-submodules --shallow-submodules \
+      https://github.com/open-telemetry/opentelemetry-cpp.git
+
+WORKDIR /src/opentelemetry-cpp/build
+RUN cmake .. \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/opt/otel \
+      -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+      -DBUILD_TESTING=OFF \
+      -DWITH_EXAMPLES=OFF \
+      -DWITH_OTLP_HTTP=ON \
+      -DWITH_OTLP_GRPC=OFF \
+      -DWITH_OTLP_HTTP_COMPRESSION=OFF \
+      -DWITH_ABSEIL=OFF \
+ && cmake --build . -j"$(nproc)" \
+ && cmake --install .
+
+# Artifact image: only the installed SDK (headers, libs, CMake config).
+# export-artifacts.sh copies /opt/otel out to ./artifacts/otel on the host.
+FROM debian:bookworm-slim
+
+COPY --from=otel-sdk-build /opt/otel /opt/otel
+
+CMD ["true"]
